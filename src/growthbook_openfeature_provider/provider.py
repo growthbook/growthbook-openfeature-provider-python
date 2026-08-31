@@ -43,6 +43,14 @@ _SOURCE_TO_REASON = {
     "defaultValue": Reason.DEFAULT,
 }
 
+# Sources that mean GrowthBook could not evaluate the flag at all, rather than
+# evaluating it to a value. Mirrors the JavaScript provider's translate-result,
+# so a missing flag is reported the same way in both SDKs.
+_SOURCE_TO_ERROR = {
+    "unknownFeature": ErrorCode.FLAG_NOT_FOUND,
+    "cyclicPrerequisite": ErrorCode.PARSE_ERROR,
+}
+
 
 @dataclass
 class GrowthBookProviderOptions:
@@ -375,6 +383,19 @@ class GrowthBookProvider(AbstractProvider):
                     error_code=None  # Ensure no error code is set for default values
                 )
 
+            # GrowthBook reports an unknown flag or a broken prerequisite chain
+            # through `source` with a null value. Check this before the null-value
+            # shortcut below, otherwise a missing flag is indistinguishable from a
+            # flag that is simply off.
+            source: Optional[str] = getattr(feature_result, 'source', None)
+            if source in _SOURCE_TO_ERROR:
+                return FlagResolutionDetails(
+                    value=default_value,
+                    error_code=_SOURCE_TO_ERROR[source],
+                    error_message=f"GrowthBook could not evaluate '{flag_key}': {source}",
+                    reason=Reason.ERROR,
+                )
+
             if feature_result.value is None:
                 return FlagResolutionDetails(value=default_value, reason=Reason.DEFAULT)
 
@@ -390,7 +411,6 @@ class GrowthBookProvider(AbstractProvider):
                     reason=Reason.ERROR
                 )
 
-            source: Optional[str] = getattr(feature_result, 'source', None)
             reason = (
                 _SOURCE_TO_REASON.get(source, Reason.UNKNOWN)
                 if source
@@ -526,6 +546,11 @@ class GrowthBookProvider(AbstractProvider):
 
     async def close(self):
         """Close the provider and cleanup resources"""
+        # Let in-flight tracking events finish before tearing the client down,
+        # otherwise shutdown silently discards them.
+        if self._tracking_tasks:
+            await asyncio.gather(*tuple(self._tracking_tasks), return_exceptions=True)
+
         if self.client:
             await self.client.close()
             self.client = None
@@ -540,8 +565,17 @@ class GrowthBookProvider(AbstractProvider):
         """Forward an OpenFeature tracking event to GrowthBook.
 
         OpenFeature's ``track`` is synchronous while GrowthBook's ``log_event``
-        is a coroutine, so the event is scheduled fire-and-forget rather than
-        awaited — tracking must never block or fail a request path.
+        is a coroutine, so the two are bridged differently depending on the
+        caller:
+
+        * inside a running event loop the event is scheduled fire-and-forget,
+          so the caller is not blocked;
+        * from a plain synchronous caller there is no loop to schedule on, so
+          the event is driven to completion inline. How long that takes is up
+          to the configured event logger.
+
+        Either way a failure is logged rather than raised: tracking must not
+        break the calling path.
 
         Requires an ``event_logger`` or the GrowthBook tracking plugin to be
         configured on :class:`GrowthBookProviderOptions`; without one GrowthBook

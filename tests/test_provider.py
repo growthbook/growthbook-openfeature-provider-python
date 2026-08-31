@@ -362,13 +362,19 @@ def test_experiment_consistency(mocked_provider, evaluation_context):
     assert second_result.variant == first_result.variant
 
 def test_unknown_flag(mocked_provider, evaluation_context):
-    """Test behavior with unknown flags returns default value"""
+    """Unknown flags return the default value, flagged as FLAG_NOT_FOUND.
+
+    The value is still the caller's default, so get_*_value is unaffected; only
+    the details carry the error. That is what lets a typo be told apart from a
+    flag that is deliberately off.
+    """
     provider = mocked_provider
-    
+
     result = provider.resolve_boolean_details("unknown-flag", False, evaluation_context)
-    
+
     assert result.value is False
-    assert result.reason == Reason.DEFAULT
+    assert result.error_code == ErrorCode.FLAG_NOT_FOUND
+    assert result.reason == Reason.ERROR
 
 def test_provider_not_ready():
     """Test behavior when provider is not initialized"""

@@ -78,7 +78,7 @@ def ctx():
 # --- lifecycle -------------------------------------------------------------
 
 
-def test_initialize_matches_openfeature_signature(provider, ctx):
+def test_initialize_matches_openfeature_signature():
     """OpenFeature calls initialize(evaluation_context); it must not be async."""
     import inspect
 
@@ -192,6 +192,19 @@ def test_experiment_reports_split_not_targeting_match(provider, ctx):
     assert result.variant in ("0", "1")
 
 
+def test_unknown_flag_reports_flag_not_found(provider, ctx):
+    """A missing flag must be distinguishable from a flag that is simply off.
+
+    GrowthBook signals this via source="unknownFeature" with a null value, which
+    the null-value shortcut used to swallow into a plain DEFAULT. The JavaScript
+    provider reports FLAG_NOT_FOUND here, so Python now matches.
+    """
+    result = provider.resolve_boolean_details("no-such-flag", False, ctx)
+    assert result.value is False
+    assert result.error_code == ErrorCode.FLAG_NOT_FOUND
+    assert result.reason == Reason.ERROR
+
+
 # --- type validation -------------------------------------------------------
 
 
@@ -303,6 +316,31 @@ def test_track_without_details_sends_empty_properties(provider, ctx):
 
     _, properties, _ = provider.client.log_event.await_args.args
     assert properties == {}
+
+
+async def test_close_waits_for_inflight_tracking_events():
+    """Shutdown must not silently discard events already scheduled."""
+    import asyncio
+
+    p = GrowthBookProvider(
+        GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+    )
+    with patch("growthbook.FeatureRepository.load_features_async") as mock_load:
+        mock_load.return_value = PAYLOAD
+        await p.initialize_async()
+
+    delivered = []
+
+    async def slow_log_event(name, properties, user_context):
+        await asyncio.sleep(0.05)
+        delivered.append(name)
+
+    p.client.log_event = slow_log_event
+    p.track("purchase", EvaluationContext(targeting_key="user-123"))
+    assert delivered == []  # scheduled, not yet run
+
+    await p.close()
+    assert delivered == ["purchase"]
 
 
 def test_track_before_initialize_is_a_noop():

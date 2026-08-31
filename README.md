@@ -90,7 +90,11 @@ async def main():
         }
     )
 
-    details = await provider.resolve_boolean_details_async("my-flag", False, context)
+    # Go through the OpenFeature client, not the provider. The client applies
+    # hooks and telemetry; calling provider.resolve_*_details_async directly
+    # bypasses both.
+    client = api.get_client("my-app")
+    details = await client.get_boolean_details_async("my-flag", False, context)
     print(f"Flag value: {details.value}, reason: {details.reason}")
 
     await provider.close()
@@ -184,39 +188,52 @@ object_value = client.get_object_value("my-object-flag", {"default": True}, cont
 
 ### Asynchronous Methods (recommended for async contexts)
 
+Use the OpenFeature client's `_async` methods. They dispatch to the provider's
+async resolvers while still applying hooks and telemetry — calling
+`provider.resolve_*_details_async` directly skips both.
+
 ```python
+client = api.get_client("my-app")
+
 # Boolean flags
-boolean_details = await provider.resolve_boolean_details_async("my-boolean-flag", False, context)
-boolean_value = boolean_details.value
+boolean_value = await client.get_boolean_value_async("my-boolean-flag", False, context)
+boolean_details = await client.get_boolean_details_async("my-boolean-flag", False, context)
 
 # String flags
-string_details = await provider.resolve_string_details_async("my-string-flag", "default", context)
-string_value = string_details.value
+string_value = await client.get_string_value_async("my-string-flag", "default", context)
 
 # Integer flags
-int_details = await provider.resolve_integer_details_async("my-number-flag", 0, context)
-int_value = int_details.value
+int_value = await client.get_integer_value_async("my-number-flag", 0, context)
 
 # Float flags
-float_details = await provider.resolve_float_details_async("my-float-flag", 0.0, context)
-float_value = float_details.value
+float_value = await client.get_float_value_async("my-float-flag", 0.0, context)
 
 # Object flags
-object_details = await provider.resolve_object_details_async("my-object-flag", {"default": True}, context)
-object_value = object_details.value
+object_value = await client.get_object_value_async("my-object-flag", {"default": True}, context)
 ```
 
 ### Evaluation Results
 
-Evaluation results include `value`, `reason` and `variant`:
+Evaluation results include `value`, `reason`, `variant` and, on failure,
+`error_code`:
 
 ```python
-# Asynchronous evaluation
-details = await provider.resolve_boolean_details_async("my-flag", False, context)
+details = await client.get_boolean_details_async("my-flag", False, context)
 print(f"Value: {details.value}")
-print(f"Reason: {details.reason}")
-print(f"Variant: {details.variant}")
+print(f"Reason: {details.reason}")        # SPLIT for experiments, TARGETING_MATCH for rules
+print(f"Variant: {details.variant}")      # variation id for experiments, rule id otherwise
+print(f"Error: {details.error_code}")     # e.g. FLAG_NOT_FOUND for an unknown flag
 ```
+
+Reasons map from GrowthBook's evaluation source:
+
+| GrowthBook source | OpenFeature reason | Variant |
+| --- | --- | --- |
+| `experiment` | `SPLIT` | variation id |
+| `force`, `override`, `prerequisite` | `TARGETING_MATCH` | rule id |
+| `defaultValue` | `DEFAULT` | rule id, if any |
+| `unknownFeature` | `ERROR` (`FLAG_NOT_FOUND`) | — |
+| `cyclicPrerequisite` | `ERROR` (`PARSE_ERROR`) | — |
 
 ## Tracking
 
@@ -239,6 +256,8 @@ the event.
 The provider handles various error conditions gracefully:
 
 - **Uninitialized provider**: Returns `PROVIDER_NOT_READY` error
+- **Unknown flag**: Returns `FLAG_NOT_FOUND`, so a typo is distinguishable from
+  a flag that is deliberately off. The value is still your default.
 - **Missing targeting key**: Returns `TARGETING_KEY_MISSING` error when neither
   `targeting_key` nor an `id` attribute is supplied
 - **Type mismatch**: Returns `TYPE_MISMATCH` error. Flag values are validated,
