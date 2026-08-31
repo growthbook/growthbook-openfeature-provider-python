@@ -8,6 +8,7 @@ import traceback
 from openfeature.provider import AbstractProvider, Metadata
 from openfeature.evaluation_context import EvaluationContext
 from openfeature.hook import Hook
+from openfeature.track import TrackingEventDetails
 from openfeature.flag_evaluation import (
     FlagResolutionDetails,
     FlagValueType,
@@ -221,6 +222,7 @@ class GrowthBookProvider(AbstractProvider):
 
         self.client: Optional[GrowthBookClient] = None
         self.initialized = False
+        self._tracking_tasks: set = set()
 
     def initialize(self, evaluation_context: Optional[EvaluationContext] = None) -> None:
         """Initialize the GrowthBook client.
@@ -528,3 +530,57 @@ class GrowthBookProvider(AbstractProvider):
             await self.client.close()
             self.client = None
             self.initialized = False
+
+    def track(
+        self,
+        tracking_event_name: str,
+        evaluation_context: Optional[EvaluationContext] = None,
+        tracking_event_details: Optional[TrackingEventDetails] = None,
+    ) -> None:
+        """Forward an OpenFeature tracking event to GrowthBook.
+
+        OpenFeature's ``track`` is synchronous while GrowthBook's ``log_event``
+        is a coroutine, so the event is scheduled fire-and-forget rather than
+        awaited — tracking must never block or fail a request path.
+
+        Requires an ``event_logger`` or the GrowthBook tracking plugin to be
+        configured on :class:`GrowthBookProviderOptions`; without one GrowthBook
+        logs a warning and drops the event.
+        """
+        if not self.client or not self.initialized:
+            logger.warning("track() called before the provider was initialized; dropping event")
+            return
+
+        user_context = self._create_user_context(evaluation_context)
+
+        # TrackingEventDetails carries a distinguished numeric `value` alongside
+        # free-form attributes; GrowthBook takes a single properties dict, so the
+        # value is folded in under a "value" key when present.
+        properties: Dict[str, Any] = {}
+        if tracking_event_details is not None:
+            properties.update(tracking_event_details.attributes)
+            if tracking_event_details.value is not None:
+                properties["value"] = tracking_event_details.value
+
+        coro = self.client.log_event(tracking_event_name, properties, user_context)
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            run_async_legacy(coro)
+            return
+
+        task = loop.create_task(coro)
+        # Retain a reference so the task is not garbage-collected mid-flight, and
+        # surface failures instead of letting them vanish into a dropped task.
+        self._tracking_tasks.add(task)
+        task.add_done_callback(self._tracking_tasks.discard)
+        task.add_done_callback(_log_tracking_failure)
+
+
+def _log_tracking_failure(task: "asyncio.Task[None]") -> None:
+    if task.cancelled():
+        return
+    exc = task.exception()
+    if exc is not None:
+        logger.error("Error forwarding tracking event to GrowthBook: %s", exc)

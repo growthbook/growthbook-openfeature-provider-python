@@ -6,18 +6,20 @@ These cover the behaviours that were previously wrong or unreachable:
 * ``reason`` derived from GrowthBook's ``source`` rather than from ``ruleId``
 * type validation instead of silent coercion
 * targeting-key handling, including precedence against an explicit ``id``
+* ``track()`` forwarding to GrowthBook's event logger
 
 Feature payloads are mocked at the repository boundary so the real GrowthBook
 evaluation logic runs; asserting against hand-built ``FeatureResult`` mocks
 would not exercise the mapping under test.
 """
 import pytest
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 
 from openfeature import api
 from openfeature.evaluation_context import EvaluationContext
 from openfeature.flag_evaluation import Reason, ErrorCode
 from openfeature.provider import ProviderStatus
+from openfeature.track import TrackingEventDetails
 
 from growthbook_openfeature_provider import GrowthBookProvider, GrowthBookProviderOptions
 from growthbook_openfeature_provider.provider import run_async_legacy
@@ -277,3 +279,59 @@ def test_missing_targeting_key_reports_error(provider):
     result = provider.resolve_boolean_details("plain-bool", False, EvaluationContext())
     assert result.value is False
     assert result.error_code == ErrorCode.TARGETING_KEY_MISSING
+
+
+# --- tracking --------------------------------------------------------------
+
+
+def test_track_forwards_to_log_event(provider, ctx):
+    """TrackingEventDetails splits value from attributes; GrowthBook takes one dict."""
+    provider.client.log_event = AsyncMock()
+    details = TrackingEventDetails(value=42, attributes={"sku": "abc-1"})
+    provider.track("purchase", ctx, details)
+
+    provider.client.log_event.assert_awaited_once()
+    event_name, properties, user_context = provider.client.log_event.await_args.args
+    assert event_name == "purchase"
+    assert properties == {"sku": "abc-1", "value": 42}
+    assert user_context.attributes["id"] == "user-123"
+
+
+def test_track_without_details_sends_empty_properties(provider, ctx):
+    provider.client.log_event = AsyncMock()
+    provider.track("pageview", ctx)
+
+    _, properties, _ = provider.client.log_event.await_args.args
+    assert properties == {}
+
+
+def test_track_before_initialize_is_a_noop():
+    p = GrowthBookProvider(
+        GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+    )
+    p.track("purchase", EvaluationContext(targeting_key="user-123"), {})
+
+
+def test_tracking_callback_accepts_growthbook_keyword_arguments():
+    """GrowthBook invokes on_experiment_viewed with keyword arguments.
+
+    The option was previously typed as a one-positional-argument callable, so
+    following the annotation produced a TypeError at assignment time.
+    """
+    received = {}
+
+    def on_experiment_viewed(*, experiment, result, user_context):
+        received["experiment"] = experiment
+
+    options = GrowthBookProviderOptions(
+        api_host="https://cdn.growthbook.io",
+        client_key="test-key",
+        on_experiment_viewed=on_experiment_viewed,
+    )
+    p = GrowthBookProvider(options)
+    assert p.gb_options.on_experiment_viewed is on_experiment_viewed
+
+    p.gb_options.on_experiment_viewed(
+        experiment="exp", result="res", user_context="ctx"
+    )
+    assert received["experiment"] == "exp"
