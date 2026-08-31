@@ -11,26 +11,36 @@ authors = [{ name = "GrowthBook Maintainers", email = "hello@growthbook.io" }]
 license = { file = "LICENSE" }
 classifiers = [
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.9",
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Intended Audience :: Developers",
     "Topic :: Software Development :: Libraries :: Python Modules",
 ]
+# Both floors are real requirements, not aspirations:
+#   - openfeature-sdk 0.10.0 is where set_provider_and_wait and the provider
+#     track() hook land, and it requires Python 3.10+.
+#   - growthbook 3.0.0 invokes tracking callbacks by keyword; earlier versions
+#     pass them positionally, so on_experiment_viewed is not compatible across
+#     the boundary.
+# Upper bounds keep the next major from being pulled in silently, which is how
+# the 1.x -> 3.x drift happened.
 dependencies = [
-    "openfeature-sdk>=0.8.1",
-    # "growthbook @ git+https://github.com/growthbook/growthbook-python.git@feat/multi-context"
-    "growthbook>=1.2.1"
+    "openfeature-sdk>=0.10.0,<0.11.0",
+    "growthbook>=3.0.0,<4.0.0",
 ]
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0.0",
-    "pytest-asyncio>=0.21.0",
+    # pytest-asyncio is capped: 1.1+ changes event-loop teardown in a way the
+    # sync bridge in run_async_legacy does not survive. Lifting the cap needs
+    # that helper reworked, not just a version bump.
+    "pytest>=8.0.0,<9.0.0",
+    "pytest-asyncio>=1.0.0,<1.1.0",
     "pytest-cov>=4.0.0",
     "black>=23.0.0",
     "isort>=5.12.0",
@@ -47,7 +57,7 @@ allow-direct-references = true
 
 [tool.black]
 line-length = 100
-target-version = ["py39"]
+target-version = ["py310"]
 
 [tool.isort]
 profile = "black"
