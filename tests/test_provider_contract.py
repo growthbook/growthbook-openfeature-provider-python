@@ -1,0 +1,279 @@
+"""Regression tests for the OpenFeature contract and GrowthBook parity.
+
+These cover the behaviours that were previously wrong or unreachable:
+
+* the provider lifecycle (``initialize`` / ``shutdown``) as OpenFeature calls it
+* ``reason`` derived from GrowthBook's ``source`` rather than from ``ruleId``
+* type validation instead of silent coercion
+* targeting-key handling, including precedence against an explicit ``id``
+
+Feature payloads are mocked at the repository boundary so the real GrowthBook
+evaluation logic runs; asserting against hand-built ``FeatureResult`` mocks
+would not exercise the mapping under test.
+"""
+import pytest
+from unittest.mock import patch
+
+from openfeature import api
+from openfeature.evaluation_context import EvaluationContext
+from openfeature.flag_evaluation import Reason, ErrorCode
+from openfeature.provider import ProviderStatus
+
+from growthbook_openfeature_provider import GrowthBookProvider, GrowthBookProviderOptions
+from growthbook_openfeature_provider.provider import run_async_legacy
+
+
+PAYLOAD = {
+    "features": {
+        # No rules: served straight from the default.
+        "plain-bool": {"defaultValue": True, "rules": []},
+        "plain-string": {"defaultValue": "hello", "rules": []},
+        "plain-int": {"defaultValue": 42, "rules": []},
+        "plain-object": {"defaultValue": {"key": "value"}, "rules": []},
+        # A forced rule carrying an id -> TARGETING_MATCH, variant is the rule id.
+        "forced": {
+            "defaultValue": False,
+            "rules": [{"id": "rule-42", "condition": {"country": "US"}, "force": True}],
+        },
+        # A 100%-coverage experiment -> SPLIT, variant is the variation index.
+        # GrowthBook sets ruleId here too, which is why `source` has to drive the
+        # reason: keying off ruleId reported every experiment as a targeting match.
+        "experimented": {
+            "defaultValue": "control",
+            "rules": [
+                {
+                    "id": "exp-rule",
+                    "key": "my-experiment",
+                    "variations": ["control", "treatment"],
+                    "coverage": 1.0,
+                    "weights": [0.5, 0.5],
+                }
+            ],
+        },
+    },
+    "savedGroups": {},
+}
+
+
+@pytest.fixture
+def provider():
+    p = GrowthBookProvider(
+        GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+    )
+    with patch("growthbook.FeatureRepository.load_features_async") as mock_load:
+        mock_load.return_value = PAYLOAD
+        p.initialize()
+        yield p
+    if p.client:
+        run_async_legacy(p.close())
+
+
+@pytest.fixture
+def ctx():
+    return EvaluationContext(targeting_key="user-123", attributes={"country": "US"})
+
+
+# --- lifecycle -------------------------------------------------------------
+
+
+def test_initialize_matches_openfeature_signature(provider, ctx):
+    """OpenFeature calls initialize(evaluation_context); it must not be async."""
+    import inspect
+
+    sig = inspect.signature(GrowthBookProvider.initialize)
+    assert "evaluation_context" in sig.parameters
+    assert not inspect.iscoroutinefunction(GrowthBookProvider.initialize)
+
+
+def test_set_provider_reaches_ready_state():
+    """Registering the provider must reach READY, not a swallowed PROVIDER_ERROR.
+
+    Previously initialize() took no evaluation_context, so the registry's call
+    raised TypeError, was caught, and the provider sat in ERROR forever.
+    """
+    p = GrowthBookProvider(
+        GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+    )
+    try:
+        with patch("growthbook.FeatureRepository.load_features_async") as mock_load:
+            mock_load.return_value = PAYLOAD
+            api.set_provider_and_wait(p)
+            assert api.get_client().get_provider_status() == ProviderStatus.READY
+    finally:
+        api.clear_providers()
+
+
+def test_shutdown_closes_the_client():
+    """OpenFeature calls shutdown(); without it the client leaked background refresh."""
+    p = GrowthBookProvider(
+        GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+    )
+    with patch("growthbook.FeatureRepository.load_features_async") as mock_load:
+        mock_load.return_value = PAYLOAD
+        p.initialize()
+
+    assert p.client is not None
+    p.shutdown()
+    assert p.client is None
+    assert p.initialized is False
+
+
+def test_failed_feature_load_does_not_pin_provider_to_not_ready():
+    """A transient fetch failure must not brick the provider permanently.
+
+    `initialized` used to be assigned the result of the first feature fetch, so
+    a startup blip meant every later evaluation returned PROVIDER_NOT_READY even
+    once a background refresh had recovered the payload.
+    """
+    p = GrowthBookProvider(
+        GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+    )
+    try:
+        with patch("growthbook.FeatureRepository.load_features_async") as mock_load:
+            mock_load.side_effect = RuntimeError("network down")
+            p.initialize()
+
+        assert p.initialized is True
+        result = p.resolve_boolean_details(
+            "plain-bool", False, EvaluationContext(targeting_key="user-123")
+        )
+        # No features loaded, so the default is served -- but as DEFAULT, not as
+        # a permanent PROVIDER_NOT_READY error.
+        assert result.error_code != ErrorCode.PROVIDER_NOT_READY
+    finally:
+        if p.client:
+            run_async_legacy(p.close())
+
+
+def test_initialize_is_idempotent():
+    """An async app inits itself and then registers; the second call must no-op."""
+    p = GrowthBookProvider(
+        GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+    )
+    try:
+        with patch("growthbook.FeatureRepository.load_features_async") as mock_load:
+            mock_load.return_value = PAYLOAD
+            p.initialize()
+            first_client = p.client
+            p.initialize()
+            assert p.client is first_client
+    finally:
+        if p.client:
+            run_async_legacy(p.close())
+
+
+# --- reason mapping --------------------------------------------------------
+
+
+def test_default_value_reports_default(provider, ctx):
+    result = provider.resolve_boolean_details("plain-bool", False, ctx)
+    assert result.value is True
+    assert result.reason == Reason.DEFAULT
+
+
+def test_forced_rule_reports_targeting_match(provider, ctx):
+    result = provider.resolve_boolean_details("forced", False, ctx)
+    assert result.value is True
+    assert result.reason == Reason.TARGETING_MATCH
+    assert result.variant == "rule-42"
+
+
+def test_experiment_reports_split_not_targeting_match(provider, ctx):
+    """GrowthBook sets ruleId on experiment results too.
+
+    The old code checked ruleId first, so this case reported TARGETING_MATCH
+    with the rule id and the experiment branch was unreachable.
+    """
+    result = provider.resolve_string_details("experimented", "fallback", ctx)
+    assert result.reason == Reason.SPLIT
+    assert result.value in ("control", "treatment")
+    assert result.variant in ("0", "1")
+
+
+# --- type validation -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "flag_key,resolver,default",
+    [
+        ("plain-string", "resolve_boolean_details", False),
+        ("plain-int", "resolve_string_details", "fallback"),
+        ("plain-bool", "resolve_integer_details", 0),
+        ("plain-object", "resolve_string_details", "fallback"),
+        ("plain-bool", "resolve_object_details", {}),
+    ],
+)
+def test_type_mismatch_returns_default_and_error(provider, ctx, flag_key, resolver, default):
+    """Mistyped flags must surface TYPE_MISMATCH rather than coerce.
+
+    Coercion previously produced plausible wrong values: bool("false") is True,
+    str(123) is "123", list of a dict yields its keys.
+    """
+    result = getattr(provider, resolver)(flag_key, default, ctx)
+    assert result.value == default
+    assert result.error_code == ErrorCode.TYPE_MISMATCH
+    assert result.reason == Reason.ERROR
+
+
+def test_bool_is_not_accepted_as_integer(provider, ctx):
+    """bool subclasses int in Python; an isinstance check alone would let it pass."""
+    result = provider.resolve_integer_details("plain-bool", 7, ctx)
+    assert result.value == 7
+    assert result.error_code == ErrorCode.TYPE_MISMATCH
+
+
+def test_integer_widens_to_float(provider, ctx):
+    """GrowthBook has one number type while OpenFeature splits int/float.
+
+    Widening is lossless, so an int flag satisfies a float accessor and is
+    returned as a float.
+    """
+    result = provider.resolve_float_details("plain-int", 0.0, ctx)
+    assert result.error_code is None
+    assert result.value == 42.0
+    assert isinstance(result.value, float)
+
+
+def test_float_does_not_narrow_to_integer(provider, ctx):
+    """The reverse conversion loses precision and must be rejected."""
+    with patch("growthbook.FeatureRepository.load_features_async") as mock_load:
+        mock_load.return_value = {
+            "features": {"floaty": {"defaultValue": 3.9, "rules": []}},
+            "savedGroups": {},
+        }
+        p = GrowthBookProvider(
+            GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+        )
+        p.initialize()
+
+    try:
+        result = p.resolve_integer_details("floaty", 0, ctx)
+        assert result.value == 0
+        assert result.error_code == ErrorCode.TYPE_MISMATCH
+    finally:
+        run_async_legacy(p.close())
+
+
+# --- targeting key ---------------------------------------------------------
+
+
+def test_targeting_key_populates_growthbook_id(provider):
+    context = EvaluationContext(targeting_key="user-123", attributes={"country": "US"})
+    user_context = provider._create_user_context(context)
+    assert user_context.attributes["id"] == "user-123"
+
+
+def test_explicit_id_wins_over_targeting_key(provider):
+    """Setting both is the portable pattern; the named attribute must not be clobbered."""
+    context = EvaluationContext(
+        targeting_key="from-targeting-key", attributes={"id": "explicit-id"}
+    )
+    user_context = provider._create_user_context(context)
+    assert user_context.attributes["id"] == "explicit-id"
+
+
+def test_missing_targeting_key_reports_error(provider):
+    """Without an id GrowthBook cannot bucket, so say so instead of looking disabled."""
+    result = provider.resolve_boolean_details("plain-bool", False, EvaluationContext())
+    assert result.value is False
+    assert result.error_code == ErrorCode.TARGETING_KEY_MISSING
