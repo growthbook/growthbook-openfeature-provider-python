@@ -29,11 +29,8 @@ def sync_example():
         enabled=True
     ))
     
-    # Initialize synchronously
-    provider.initialize_sync()
-    
-    # Register with OpenFeature
-    api.set_provider(provider)
+    # set_provider_and_wait initializes the provider and blocks until READY
+    api.set_provider_and_wait(provider)
     
     # Get a client
     client = api.get_client("my-app")
@@ -66,6 +63,11 @@ def sync_example():
         asyncio.run(provider.close())
 
 
+def on_experiment_viewed(*, experiment, result, user_context):
+    """GrowthBook calls tracking callbacks by keyword; these names are required."""
+    print(f"Experiment viewed: {experiment.key} -> variation {result.variationId}")
+
+
 # Example of asynchronous usage
 async def async_example():
     print("\n=== Asynchronous Usage Example ===")
@@ -76,15 +78,14 @@ async def async_example():
         client_key="sdk-abc123",  # Replace with your actual SDK key
         decryption_key="",  # Optional, for encrypted features
         qa_mode=False,
-        # Optional callback when experiments are viewed
-        on_experiment_viewed=lambda exp: print(f"Experiment viewed: {exp.key}")
+        # GrowthBook invokes this with keyword arguments, so the parameter
+        # names experiment/result/user_context are part of the contract.
+        on_experiment_viewed=on_experiment_viewed,
     ))
-    
-    # Initialize asynchronously
-    await provider.initialize()
-    
-    # Register with OpenFeature
-    api.set_provider(provider)
+
+    # Await the boot, then register. The repeat initialize is a no-op.
+    await provider.initialize_async()
+    api.set_provider_and_wait(provider)
     
     # Get a client
     client = api.get_client("my-async-app")
@@ -127,15 +128,14 @@ def error_handling_example():
         client_key="invalid-key"
     ))
     
-    # Initialize (this will likely fail but we'll handle it)
+    # Registering initializes the provider. Against an unreachable host the
+    # feature fetch fails, so the provider never reaches READY and evaluations
+    # fall back to their defaults instead of raising.
     try:
-        provider.initialize_sync()
-        print("Provider initialized successfully (unexpected)")
+        api.set_provider_and_wait(provider)
     except Exception as e:
         print(f"Provider initialization failed (expected): {e}")
-    
-    # Register with OpenFeature anyway to demonstrate error handling in flag evaluation
-    api.set_provider(provider)
+
     client = api.get_client("error-app")
     
     # Create a context
