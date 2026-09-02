@@ -35,11 +35,16 @@ ObjectValue = Union[Sequence[FlagValueType], Mapping[str, FlagValueType]]
 # `ruleId` and `experimentResult` on experiment results, so `source` is the only
 # field that distinguishes them; branching on `ruleId` first would report every
 # experiment as a targeting match.
+# The force mapping is lossy by necessity: GrowthBook reports "force" for
+# forced rules whether or not the rule carried conditions or rollout coverage,
+# and the result does not include the rule definition. Overrides are
+# programmatic forces (STATIC), and a prerequisite-blocked feature falls back
+# to the caller's default (DEFAULT); both match the JS and Go providers.
 _SOURCE_TO_REASON = {
     "experiment": Reason.SPLIT,
     "force": Reason.TARGETING_MATCH,
-    "override": Reason.TARGETING_MATCH,
-    "prerequisite": Reason.TARGETING_MATCH,
+    "override": Reason.STATIC,
+    "prerequisite": Reason.DEFAULT,
     "defaultValue": Reason.DEFAULT,
 }
 
@@ -230,7 +235,9 @@ class GrowthBookProvider(AbstractProvider):
 
         self.client: Optional[GrowthBookClient] = None
         self.initialized = False
+        self._closed = False
         self._tracking_tasks: set = set()
+        self._lifecycle_tasks: set = set()
 
     def initialize(self, evaluation_context: Optional[EvaluationContext] = None) -> None:
         """Initialize the GrowthBook client.
@@ -265,8 +272,20 @@ class GrowthBookProvider(AbstractProvider):
         if self.client is not None:
             return
 
+        # A fresh initialize supersedes any earlier shutdown: re-registering a
+        # previously shut-down provider is legitimate.
+        self._closed = False
+
         client = GrowthBookClient(options=self.gb_options)
         loaded = await client.initialize()
+
+        # Shutdown may have run while the boot was awaiting, before self.client
+        # was assigned. Completing the assignment would resurrect a provider
+        # that believes it is closed, and leak the freshly created client.
+        if self._closed:
+            await client.close()
+            return
+
         self.client = client
 
         # `initialized` tracks whether the provider booted, not whether the
@@ -292,9 +311,30 @@ class GrowthBookProvider(AbstractProvider):
         This is the OpenFeature lifecycle hook, called when the provider is
         replaced or when ``api.shutdown()`` runs. Without it the client's
         background feature refresh would outlive the provider.
+
+        The client's resources belong to the event loop that created them, so
+        when this is called from inside a running loop the close is scheduled
+        on that loop rather than driven from a helper thread -- closing
+        loop-bound resources cross-thread is what produced
+        ``RuntimeError: This event loop is already running`` for async
+        applications. Async applications that need the close to complete
+        deterministically should ``await provider.close()`` themselves.
         """
-        if self.client:
+        self._closed = True
+        if not self.client:
+            return
+
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
             run_async_legacy(self.close())
+            return
+
+        # Not _tracking_tasks: close() drains that set, so parking the close
+        # task there would make it await itself and never finish.
+        task = loop.create_task(self.close())
+        self._lifecycle_tasks.add(task)
+        task.add_done_callback(self._lifecycle_tasks.discard)
 
     def get_metadata(self) -> Metadata:
         """Return provider metadata"""
@@ -357,19 +397,10 @@ class GrowthBookProvider(AbstractProvider):
             # Convert OpenFeature context to GrowthBook context
             user_context = self._create_user_context(evaluation_context)
 
-            # GrowthBook cannot bucket without an id: rollouts return their
-            # default and experiments never assign. Surface that rather than
-            # letting the flag look silently disabled.
-            if not user_context.attributes.get('id'):
-                return FlagResolutionDetails(
-                    value=default_value,
-                    error_code=ErrorCode.TARGETING_KEY_MISSING,
-                    error_message=(
-                        "No targeting key or 'id' attribute in the evaluation context; "
-                        "GrowthBook cannot bucket this user."
-                    ),
-                    reason=Reason.ERROR
-                )
+            # No id-required gate here: plain flags need no subject at all, and
+            # experiments may hash on a custom attribute such as deviceId.
+            # GrowthBook itself skips only the rules whose hash attribute is
+            # absent, which is the correct scoping.
 
             # Evaluate the feature using eval_feature - properly await the async call
             logger.debug(f"Evaluating feature {flag_key} with context {user_context}")

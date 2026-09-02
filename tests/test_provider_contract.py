@@ -37,6 +37,20 @@ PAYLOAD = {
             "defaultValue": False,
             "rules": [{"id": "rule-42", "condition": {"country": "US"}, "force": True}],
         },
+        # An experiment hashing on a custom attribute: must work without any id.
+        "device-experiment": {
+            "defaultValue": "control",
+            "rules": [
+                {
+                    "id": "device-rule",
+                    "key": "device-experiment",
+                    "variations": ["control", "treatment"],
+                    "coverage": 1.0,
+                    "weights": [0.5, 0.5],
+                    "hashAttribute": "deviceId",
+                }
+            ],
+        },
         # A 100%-coverage experiment -> SPLIT, variant is the variation index.
         # GrowthBook sets ruleId here too, which is why `source` has to drive the
         # reason: keying off ruleId reported every experiment as a targeting match.
@@ -287,11 +301,26 @@ def test_explicit_id_wins_over_targeting_key(provider):
     assert user_context.attributes["id"] == "explicit-id"
 
 
-def test_missing_targeting_key_reports_error(provider):
-    """Without an id GrowthBook cannot bucket, so say so instead of looking disabled."""
+def test_no_targeting_key_still_evaluates_plain_flags(provider):
+    """A missing id must not block evaluation.
+
+    Plain flags need no subject at all, and experiments may hash on custom
+    attributes. A blanket TARGETING_KEY_MISSING error here broke both; only
+    the rules whose hash attribute is absent should be skipped, and GrowthBook
+    already does that scoping itself.
+    """
     result = provider.resolve_boolean_details("plain-bool", False, EvaluationContext())
-    assert result.value is False
-    assert result.error_code == ErrorCode.TARGETING_KEY_MISSING
+    assert result.value is True
+    assert result.error_code is None
+    assert result.reason == Reason.DEFAULT
+
+
+def test_experiment_on_custom_hash_attribute_works_without_id(provider):
+    """An experiment hashing on deviceId must assign with no id present."""
+    context = EvaluationContext(attributes={"deviceId": "device-42"})
+    result = provider.resolve_string_details("device-experiment", "fallback", context)
+    assert result.reason == Reason.SPLIT
+    assert result.value in ("control", "treatment")
 
 
 # --- tracking --------------------------------------------------------------
@@ -373,3 +402,61 @@ def test_tracking_callback_accepts_growthbook_keyword_arguments():
         experiment="exp", result="res", user_context="ctx"
     )
     assert received["experiment"] == "exp"
+
+
+# --- shutdown from async contexts -------------------------------------------
+
+
+async def test_shutdown_inside_running_loop_schedules_close():
+    """shutdown() from async code must not thread-hop the client's teardown.
+
+    The client's resources belong to the caller's loop; closing them from a
+    helper thread's fresh loop raised RuntimeError for async applications and
+    left the client open. Inside a running loop the close is now scheduled on
+    that loop instead.
+    """
+    import asyncio
+
+    p = GrowthBookProvider(
+        GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+    )
+    with patch("growthbook.FeatureRepository.load_features_async") as mock_load:
+        mock_load.return_value = PAYLOAD
+        await p.initialize_async()
+
+    closed = asyncio.Event()
+    original_close = p.client.close
+
+    async def tracking_close():
+        await original_close()
+        closed.set()
+
+    p.client.close = tracking_close
+    p.shutdown()  # called from inside this running loop
+
+    await asyncio.wait_for(closed.wait(), timeout=2)
+    assert p.client is None
+
+
+async def test_shutdown_during_initialize_does_not_resurrect_client():
+    """A shutdown that lands mid-boot must win over the completing initialize."""
+    import asyncio
+
+    p = GrowthBookProvider(
+        GrowthBookProviderOptions(api_host="https://cdn.growthbook.io", client_key="test-key")
+    )
+
+    release = asyncio.Event()
+
+    async def slow_load(*args, **kwargs):
+        await release.wait()
+        return PAYLOAD
+
+    with patch("growthbook.FeatureRepository.load_features_async", side_effect=slow_load):
+        boot = asyncio.create_task(p.initialize_async())
+        await asyncio.sleep(0.01)  # let the boot reach the awaited load
+        p.shutdown()  # arrives before self.client is assigned
+        release.set()
+        await boot
+
+    assert p.client is None, "initialize completed after shutdown and resurrected the client"

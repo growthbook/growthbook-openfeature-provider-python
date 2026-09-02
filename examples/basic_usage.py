@@ -102,17 +102,17 @@ async def async_example():
     )
     
     try:
-        # Evaluate different types of flags
-        print("Boolean flag:", client.get_boolean_value("my-boolean-flag", False, context))
-        print("String flag:", client.get_string_value("my-string-flag", "default", context))
-        print("Integer flag:", client.get_integer_value("my-number-flag", 0, context))
-        print("Float flag:", client.get_float_value("my-float-flag", 0.0, context))
-        print("Object flag:", client.get_object_value("my-object-flag", {"default": True}, context))
-        
-        # Evaluate with details to get more information
-        details = client.get_boolean_details("my-boolean-flag", False, context)
+        # Use the client's *_async methods: the sync ones would each block the
+        # event loop while a helper thread drives the evaluation.
+        print("Boolean flag:", await client.get_boolean_value_async("my-boolean-flag", False, context))
+        print("String flag:", await client.get_string_value_async("my-string-flag", "default", context))
+        print("Integer flag:", await client.get_integer_value_async("my-number-flag", 0, context))
+        print("Float flag:", await client.get_float_value_async("my-float-flag", 0.0, context))
+        print("Object flag:", await client.get_object_value_async("my-object-flag", {"default": True}, context))
+
+        details = await client.get_boolean_details_async("my-boolean-flag", False, context)
         print(f"Flag details: value={details.value}, reason={details.reason}, variant={details.variant}")
-        
+
     finally:
         # Clean up resources
         await provider.close()
@@ -129,21 +129,20 @@ def error_handling_example():
     ))
     
     # Registering initializes the provider. Against an unreachable host the
-    # feature fetch fails, so the provider never reaches READY and evaluations
-    # fall back to their defaults instead of raising.
-    try:
-        api.set_provider_and_wait(provider)
-    except Exception as e:
-        print(f"Provider initialization failed (expected): {e}")
+    # feature fetch fails, but the provider still reaches READY: a transient
+    # network blip must not pin it to PROVIDER_NOT_READY forever, and a
+    # background refresh can recover the payload later.
+    api.set_provider_and_wait(provider)
 
     client = api.get_client("error-app")
-    
+
     # Create a context
     context = EvaluationContext(targeting_key="user-789")
-    
-    # Evaluate a flag - should return the default value with an error
+
+    # With no features loaded, the flag is unknown: the default value comes
+    # back with a FLAG_NOT_FOUND error code rather than a silent DEFAULT.
     details = client.get_boolean_details("any-flag", True, context)
-    print(f"Flag evaluation with uninitialized provider: value={details.value}, reason={details.reason}")
+    print(f"Flag evaluation with empty payload: value={details.value}, reason={details.reason}")
     print(f"Error code: {details.error_code}, Error message: {details.error_message}")
     
     # Always clean up

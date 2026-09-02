@@ -135,9 +135,10 @@ The provider maps OpenFeature evaluation context to GrowthBook user context:
 - An explicit `id` attribute takes precedence over `targeting_key`
 - All other attributes are passed through directly
 
-GrowthBook buckets on `id`. If neither `targeting_key` nor `id` is present the
-evaluation returns your default value with a `TARGETING_KEY_MISSING` error,
-rather than silently behaving as though the flag were off.
+GrowthBook buckets on `id` by default, but a missing `id` never blocks
+evaluation: plain flags need no subject at all, and experiments may hash on a
+custom attribute such as `deviceId`. GrowthBook skips only the rules whose
+hash attribute is absent from the context.
 
 Example:
 
@@ -230,10 +231,17 @@ Reasons map from GrowthBook's evaluation source:
 | GrowthBook source | OpenFeature reason | Variant |
 | --- | --- | --- |
 | `experiment` | `SPLIT` | variation id |
-| `force`, `override`, `prerequisite` | `TARGETING_MATCH` | rule id |
+| `force` | `TARGETING_MATCH` | rule id |
+| `override` | `STATIC` | rule id |
+| `prerequisite` (blocked) | `DEFAULT` | — |
 | `defaultValue` | `DEFAULT` | rule id, if any |
 | `unknownFeature` | `ERROR` (`FLAG_NOT_FOUND`) | — |
 | `cyclicPrerequisite` | `ERROR` (`PARSE_ERROR`) | — |
+
+The `force` mapping is lossy by necessity: GrowthBook reports `force` for forced
+rules whether or not the rule carried conditions or rollout coverage, and the
+result does not include the rule definition. Consumers needing the distinction
+can read the raw source and rule id from the evaluation details.
 
 ## Tracking
 
@@ -246,10 +254,13 @@ client.track("purchase", context, TrackingEventDetails(value=42, attributes={"sk
 ```
 
 The numeric `value` is folded into the GrowthBook event properties alongside the
-attributes. Tracking is fire-and-forget: it never blocks or fails an evaluation
-path. It requires an `event_logger` or the GrowthBook tracking plugin to be set
-on `GrowthBookProviderOptions` — without one GrowthBook logs a warning and drops
-the event.
+attributes. Inside a running event loop the event is scheduled fire-and-forget,
+so the caller is not blocked; from a plain synchronous caller there is no loop
+to schedule on, so the event is driven to completion inline — how long that
+takes is up to the configured event logger. Either way a failure is logged
+rather than raised. Tracking requires an `event_logger` or the GrowthBook
+tracking plugin on `GrowthBookProviderOptions` — without one GrowthBook logs a
+warning and drops the event.
 
 ## Error Handling
 
@@ -258,8 +269,6 @@ The provider handles various error conditions gracefully:
 - **Uninitialized provider**: Returns `PROVIDER_NOT_READY` error
 - **Unknown flag**: Returns `FLAG_NOT_FOUND`, so a typo is distinguishable from
   a flag that is deliberately off. The value is still your default.
-- **Missing targeting key**: Returns `TARGETING_KEY_MISSING` error when neither
-  `targeting_key` nor an `id` attribute is supplied
 - **Type mismatch**: Returns `TYPE_MISMATCH` error. Flag values are validated,
   not coerced — reading a string flag with `get_boolean_value` is an error
   rather than `bool("false") == True`. The one exception is an integer flag read
