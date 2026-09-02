@@ -8,8 +8,9 @@ A Python implementation of an [OpenFeature](https://openfeature.dev/) provider f
 
 ## Requirements
 
-- Python 3.9 or higher
-- OpenFeature SDK 0.8.1+
+- Python 3.10 or higher
+- OpenFeature SDK 0.10.x
+- GrowthBook Python SDK 3.x
 
 ## Features
 
@@ -17,6 +18,7 @@ A Python implementation of an [OpenFeature](https://openfeature.dev/) provider f
 - Support for all flag types (boolean, string, integer, float, object)
 - Proper context mapping between OpenFeature and GrowthBook
 - Asynchronous and synchronous initialization options
+- OpenFeature tracking (`client.track()`) forwarded to GrowthBook events
 - Comprehensive error handling
 - Resource cleanup utilities
 
@@ -28,72 +30,24 @@ pip install growthbook-openfeature-provider
 
 ## Quick Start
 
-### Async Usage (Recommended)
-
-```python
-import asyncio
-from openfeature.api import OpenFeatureAPI
-from openfeature.evaluation_context import EvaluationContext
-from growthbook_openfeature_provider import GrowthBookProvider, GrowthBookProviderOptions
-
-async def main():
-    # Create and initialize the provider
-    provider = GrowthBookProvider(GrowthBookProviderOptions(
-        api_host="https://cdn.growthbook.io",
-        client_key="sdk-abc123"  # Replace with your actual SDK key
-    ))
-
-    # Initialize the provider
-    await provider.initialize()
-    
-    # Register with OpenFeature
-    OpenFeatureAPI.set_provider(provider)
-    
-    # Get a client
-    client = OpenFeatureAPI.get_client("my-app")
-    
-    # Create an evaluation context with targeting information
-    context = EvaluationContext(
-        targeting_key="user-123",
-        attributes={
-            "country": "US",
-            "email": "user@example.com",
-            "premium": True
-        }
-    )
-    
-
-    details = await provider.resolve_boolean_details_async("my-flag", False, context)
-    print(f"Flag value: {details.value}, reason: {details.reason}")
-    
-    # Clean up resources when done
-    await provider.close()
-
-# Run the async function
-asyncio.run(main())
-```
-
 ### Synchronous Usage
 
 ```python
-from openfeature.api import OpenFeatureAPI
+from openfeature import api
 from openfeature.evaluation_context import EvaluationContext
 from growthbook_openfeature_provider import GrowthBookProvider, GrowthBookProviderOptions
 
-# Create provider
 provider = GrowthBookProvider(GrowthBookProviderOptions(
     api_host="https://cdn.growthbook.io",
-    client_key="sdk-abc123"
+    client_key="sdk-abc123"  # Replace with your actual SDK key
 ))
 
-# Initialize synchronously
-provider.initialize_sync()
+# set_provider_and_wait initializes the provider and blocks until it is READY.
+# Plain set_provider() initializes on a background thread, so flags evaluated
+# immediately afterwards race it and return PROVIDER_NOT_READY.
+api.set_provider_and_wait(provider)
 
-# Register with OpenFeature
-OpenFeatureAPI.set_provider(provider)
-
-# Get a client and evaluate flags
-client = OpenFeatureAPI.get_client("my-app")
+client = api.get_client("my-app")
 context = EvaluationContext(
     targeting_key="user-123",
     attributes={"country": "US", "premium": True}
@@ -102,9 +56,50 @@ context = EvaluationContext(
 value = client.get_boolean_value("my-flag", False, context)
 print(f"Flag value: {value}")
 
-# Clean up (can be called from sync context)
+# Clean up. OpenFeature also calls this for you via api.shutdown().
+provider.shutdown()
+```
+
+### Async Usage
+
+Await the boot yourself, then register. Both steps are needed: `initialize_async()`
+starts the GrowthBook client and `set_provider_and_wait()` registers it (the
+repeat initialize is a no-op).
+
+```python
 import asyncio
-asyncio.run(provider.close())
+from openfeature import api
+from openfeature.evaluation_context import EvaluationContext
+from growthbook_openfeature_provider import GrowthBookProvider, GrowthBookProviderOptions
+
+async def main():
+    provider = GrowthBookProvider(GrowthBookProviderOptions(
+        api_host="https://cdn.growthbook.io",
+        client_key="sdk-abc123"
+    ))
+
+    await provider.initialize_async()
+    api.set_provider_and_wait(provider)
+
+    context = EvaluationContext(
+        targeting_key="user-123",
+        attributes={
+            "country": "US",
+            "email": "user@example.com",
+            "premium": True
+        }
+    )
+
+    # Go through the OpenFeature client, not the provider. The client applies
+    # hooks and telemetry; calling provider.resolve_*_details_async directly
+    # bypasses both.
+    client = api.get_client("my-app")
+    details = await client.get_boolean_details_async("my-flag", False, context)
+    print(f"Flag value: {details.value}, reason: {details.reason}")
+
+    await provider.close()
+
+asyncio.run(main())
 ```
 
 ## Configuration Options
@@ -119,15 +114,31 @@ The `GrowthBookProviderOptions` class accepts the following parameters:
 | `cache_ttl` | `int` | Cache duration in seconds | `60` |
 | `enabled` | `bool` | Whether GrowthBook is enabled | `True` |
 | `qa_mode` | `bool` | Enable QA mode for testing | `False` |
-| `on_experiment_viewed` | `Callable` | Callback when experiments are viewed | `None` |
+| `on_experiment_viewed` | `AsyncTrackingCallback` | Callback when experiments are viewed | `None` |
 | `sticky_bucket_service` | `AbstractStickyBucketService` | Service for consistent experiment assignments | `None` |
+| `event_logger` | `AsyncEventLogger` | Logger used by `track()` to forward events | `None` |
+| `tracking_plugins` | `list[PluginLike]` | GrowthBook plugins, e.g. the tracking plugin | `None` |
+
+GrowthBook invokes `on_experiment_viewed` with **keyword arguments**, so your
+callback must name its parameters exactly:
+
+```python
+def on_experiment_viewed(*, experiment, result, user_context):
+    ...
+```
 
 ## Evaluation Context
 
 The provider maps OpenFeature evaluation context to GrowthBook user context:
 
 - The `targeting_key` is mapped to the `id` attribute
+- An explicit `id` attribute takes precedence over `targeting_key`
 - All other attributes are passed through directly
+
+GrowthBook buckets on `id` by default, but a missing `id` never blocks
+evaluation: plain flags need no subject at all, and experiments may hash on a
+custom attribute such as `deviceId`. GrowthBook skips only the rules whose
+hash attribute is absent from the context.
 
 Example:
 
@@ -178,61 +189,104 @@ object_value = client.get_object_value("my-object-flag", {"default": True}, cont
 
 ### Asynchronous Methods (recommended for async contexts)
 
+Use the OpenFeature client's `_async` methods. They dispatch to the provider's
+async resolvers while still applying hooks and telemetry — calling
+`provider.resolve_*_details_async` directly skips both.
+
 ```python
+client = api.get_client("my-app")
+
 # Boolean flags
-boolean_details = await provider.resolve_boolean_details_async("my-boolean-flag", False, context)
-boolean_value = boolean_details.value
+boolean_value = await client.get_boolean_value_async("my-boolean-flag", False, context)
+boolean_details = await client.get_boolean_details_async("my-boolean-flag", False, context)
 
 # String flags
-string_details = await provider.resolve_string_details_async("my-string-flag", "default", context)
-string_value = string_details.value
+string_value = await client.get_string_value_async("my-string-flag", "default", context)
 
 # Integer flags
-int_details = await provider.resolve_integer_details_async("my-number-flag", 0, context)
-int_value = int_details.value
+int_value = await client.get_integer_value_async("my-number-flag", 0, context)
 
 # Float flags
-float_details = await provider.resolve_float_details_async("my-float-flag", 0.0, context)
-float_value = float_details.value
+float_value = await client.get_float_value_async("my-float-flag", 0.0, context)
 
 # Object flags
-object_details = await provider.resolve_object_details_async("my-object-flag", {"default": True}, context)
-object_value = object_details.value
+object_value = await client.get_object_value_async("my-object-flag", {"default": True}, context)
 ```
 
 ### Evaluation Results
 
-Evaluation results include `value`, `reason` and `variant`:
+Evaluation results include `value`, `reason`, `variant` and, on failure,
+`error_code`:
 
 ```python
-# Asynchronous evaluation
-details = await provider.resolve_boolean_details_async("my-flag", False, context)
+details = await client.get_boolean_details_async("my-flag", False, context)
 print(f"Value: {details.value}")
-print(f"Reason: {details.reason}")
-print(f"Variant: {details.variant}")
+print(f"Reason: {details.reason}")        # SPLIT for experiments, TARGETING_MATCH for rules
+print(f"Variant: {details.variant}")      # variation id for experiments, rule id otherwise
+print(f"Error: {details.error_code}")     # e.g. FLAG_NOT_FOUND for an unknown flag
 ```
+
+Reasons map from GrowthBook's evaluation source:
+
+| GrowthBook source | OpenFeature reason | Variant |
+| --- | --- | --- |
+| `experiment` | `SPLIT` | variation id |
+| `force` | `TARGETING_MATCH` | rule id |
+| `override` | `STATIC` | rule id |
+| `prerequisite` (blocked) | `DEFAULT` | — |
+| `defaultValue` | `DEFAULT` | rule id, if any |
+| `unknownFeature` | `ERROR` (`FLAG_NOT_FOUND`) | — |
+| `cyclicPrerequisite` | `ERROR` (`PARSE_ERROR`) | — |
+
+The `force` mapping is lossy by necessity: GrowthBook reports `force` for forced
+rules whether or not the rule carried conditions or rollout coverage, and the
+result does not include the rule definition. Consumers needing the distinction
+can read the raw source and rule id from the evaluation details.
+
+## Tracking
+
+OpenFeature's tracking API forwards to GrowthBook events:
+
+```python
+from openfeature.track import TrackingEventDetails
+
+client.track("purchase", context, TrackingEventDetails(value=42, attributes={"sku": "abc-1"}))
+```
+
+The numeric `value` is folded into the GrowthBook event properties alongside the
+attributes. Inside a running event loop the event is scheduled fire-and-forget,
+so the caller is not blocked; from a plain synchronous caller there is no loop
+to schedule on, so the event is driven to completion inline — how long that
+takes is up to the configured event logger. Either way a failure is logged
+rather than raised. Tracking requires an `event_logger` or the GrowthBook
+tracking plugin on `GrowthBookProviderOptions` — without one GrowthBook logs a
+warning and drops the event.
 
 ## Error Handling
 
 The provider handles various error conditions gracefully:
 
 - **Uninitialized provider**: Returns `PROVIDER_NOT_READY` error
-- **Missing targeting key**: Returns `TARGETING_KEY_MISSING` error
-- **Type conversion errors**: Returns `TYPE_MISMATCH` error
+- **Unknown flag**: Returns `FLAG_NOT_FOUND`, so a typo is distinguishable from
+  a flag that is deliberately off. The value is still your default.
+- **Type mismatch**: Returns `TYPE_MISMATCH` error. Flag values are validated,
+  not coerced — reading a string flag with `get_boolean_value` is an error
+  rather than `bool("false") == True`. The one exception is an integer flag read
+  through `get_float_value`, which widens losslessly (GrowthBook, like JSON, has
+  a single number type).
 - **Network failures**: Returns default values with `ERROR` reason
 - **General exceptions**: Returns `GENERAL` error with message
 
 ## Resource Cleanup
 
-Always clean up resources when done:
+`api.shutdown()` closes the provider for you. To do it directly:
 
 ```python
-# Async cleanup (recommended)
-await provider.close()
+# Sync
+provider.shutdown()
 
-# Sync cleanup
-import asyncio
-asyncio.run(provider.close())
+# Async
+await provider.close()
 ```
 
 ## Examples

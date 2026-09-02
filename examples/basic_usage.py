@@ -29,11 +29,8 @@ def sync_example():
         enabled=True
     ))
     
-    # Initialize synchronously
-    provider.initialize_sync()
-    
-    # Register with OpenFeature
-    api.set_provider(provider)
+    # set_provider_and_wait initializes the provider and blocks until READY
+    api.set_provider_and_wait(provider)
     
     # Get a client
     client = api.get_client("my-app")
@@ -66,6 +63,11 @@ def sync_example():
         asyncio.run(provider.close())
 
 
+def on_experiment_viewed(*, experiment, result, user_context):
+    """GrowthBook calls tracking callbacks by keyword; these names are required."""
+    print(f"Experiment viewed: {experiment.key} -> variation {result.variationId}")
+
+
 # Example of asynchronous usage
 async def async_example():
     print("\n=== Asynchronous Usage Example ===")
@@ -76,15 +78,14 @@ async def async_example():
         client_key="sdk-abc123",  # Replace with your actual SDK key
         decryption_key="",  # Optional, for encrypted features
         qa_mode=False,
-        # Optional callback when experiments are viewed
-        on_experiment_viewed=lambda exp: print(f"Experiment viewed: {exp.key}")
+        # GrowthBook invokes this with keyword arguments, so the parameter
+        # names experiment/result/user_context are part of the contract.
+        on_experiment_viewed=on_experiment_viewed,
     ))
-    
-    # Initialize asynchronously
-    await provider.initialize()
-    
-    # Register with OpenFeature
-    api.set_provider(provider)
+
+    # Await the boot, then register. The repeat initialize is a no-op.
+    await provider.initialize_async()
+    api.set_provider_and_wait(provider)
     
     # Get a client
     client = api.get_client("my-async-app")
@@ -101,17 +102,17 @@ async def async_example():
     )
     
     try:
-        # Evaluate different types of flags
-        print("Boolean flag:", client.get_boolean_value("my-boolean-flag", False, context))
-        print("String flag:", client.get_string_value("my-string-flag", "default", context))
-        print("Integer flag:", client.get_integer_value("my-number-flag", 0, context))
-        print("Float flag:", client.get_float_value("my-float-flag", 0.0, context))
-        print("Object flag:", client.get_object_value("my-object-flag", {"default": True}, context))
-        
-        # Evaluate with details to get more information
-        details = client.get_boolean_details("my-boolean-flag", False, context)
+        # Use the client's *_async methods: the sync ones would each block the
+        # event loop while a helper thread drives the evaluation.
+        print("Boolean flag:", await client.get_boolean_value_async("my-boolean-flag", False, context))
+        print("String flag:", await client.get_string_value_async("my-string-flag", "default", context))
+        print("Integer flag:", await client.get_integer_value_async("my-number-flag", 0, context))
+        print("Float flag:", await client.get_float_value_async("my-float-flag", 0.0, context))
+        print("Object flag:", await client.get_object_value_async("my-object-flag", {"default": True}, context))
+
+        details = await client.get_boolean_details_async("my-boolean-flag", False, context)
         print(f"Flag details: value={details.value}, reason={details.reason}, variant={details.variant}")
-        
+
     finally:
         # Clean up resources
         await provider.close()
@@ -127,23 +128,21 @@ def error_handling_example():
         client_key="invalid-key"
     ))
     
-    # Initialize (this will likely fail but we'll handle it)
-    try:
-        provider.initialize_sync()
-        print("Provider initialized successfully (unexpected)")
-    except Exception as e:
-        print(f"Provider initialization failed (expected): {e}")
-    
-    # Register with OpenFeature anyway to demonstrate error handling in flag evaluation
-    api.set_provider(provider)
+    # Registering initializes the provider. Against an unreachable host the
+    # feature fetch fails, but the provider still reaches READY: a transient
+    # network blip must not pin it to PROVIDER_NOT_READY forever, and a
+    # background refresh can recover the payload later.
+    api.set_provider_and_wait(provider)
+
     client = api.get_client("error-app")
-    
+
     # Create a context
     context = EvaluationContext(targeting_key="user-789")
-    
-    # Evaluate a flag - should return the default value with an error
+
+    # With no features loaded, the flag is unknown: the default value comes
+    # back with a FLAG_NOT_FOUND error code rather than a silent DEFAULT.
     details = client.get_boolean_details("any-flag", True, context)
-    print(f"Flag evaluation with uninitialized provider: value={details.value}, reason={details.reason}")
+    print(f"Flag evaluation with empty payload: value={details.value}, reason={details.reason}")
     print(f"Error code: {details.error_code}, Error message: {details.error_message}")
     
     # Always clean up

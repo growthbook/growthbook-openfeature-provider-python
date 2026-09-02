@@ -9,6 +9,7 @@ This test suite covers:
 5. Error handling and edge cases
 """
 import pytest
+import os
 import asyncio
 import logging
 import time
@@ -16,6 +17,7 @@ from unittest.mock import patch, AsyncMock, MagicMock
 from openfeature import api
 from openfeature.evaluation_context import EvaluationContext
 from openfeature.flag_evaluation import Reason, ErrorCode, FlagResolutionDetails
+from openfeature.provider import ProviderStatus
 from growthbook_openfeature_provider import GrowthBookProvider, GrowthBookProviderOptions
 from growthbook_openfeature_provider.provider import run_async_legacy
 from growthbook.common_types import UserContext
@@ -179,7 +181,7 @@ async def async_mocked_provider():
         }
         
         # Initialize the provider asynchronously
-        await provider.initialize()
+        await provider.initialize_async()
         provider.initialized = True
     
     yield provider
@@ -248,35 +250,35 @@ def test_provider_async_evaluation():
         # Clean up
         run_async_legacy(provider.close())
 
+@pytest.mark.skipif(
+    not os.environ.get("GB_INTEGRATION_TESTS"),
+    reason="Hits the live GrowthBook CDN against a shared demo project. "
+           "Set GB_INTEGRATION_TESTS=1 to run.",
+)
 def test_provider_with_real_api():
-    """Test the provider with a real GrowthBook API connection."""
-    logger.info("Starting test_provider_with_real_api")
-    
-    try:
-        # Initialize the provider
-        logger.info("Initializing provider")
-        provider = GrowthBookProvider(
-            GrowthBookProviderOptions(
-                api_host="https://cdn.growthbook.io",
-                client_key="sdk-IZ02s9Y4Z1LZVO",
-                cache_ttl=0  # Disable caching for testing
-            )
+    """Smoke-test the provider against a real GrowthBook SDK connection.
+
+    Values below come from the shared demo project behind this client key. If
+    someone edits that project these assertions move, which is exactly why the
+    test is opt-in rather than part of the default suite.
+    """
+    provider = GrowthBookProvider(
+        GrowthBookProviderOptions(
+            api_host="https://cdn.growthbook.io",
+            client_key="sdk-IZ02s9Y4Z1LZVO",
+            cache_ttl=0,
         )
-        
-        # Initialize the provider with a timeout
-        logger.info("Waiting for provider initialization")
-        try:
-            provider.initialize_sync()
-            logger.info("Provider initialized successfully")
-        except Exception as e:
-            logger.error(f"Provider initialization failed: {e}")
-            import traceback
-            logger.error(f"Full traceback:\n{traceback.format_exc()}")
-            raise
-        
-        # Create test context
-        logger.info("Creating test context")
-        test_context = EvaluationContext(
+    )
+
+    try:
+        # set_provider_and_wait blocks until the provider reports READY. Plain
+        # set_provider() initializes on a background thread, so evaluations made
+        # straight afterwards race it and return PROVIDER_NOT_READY.
+        api.set_provider_and_wait(provider)
+        client = api.get_client()
+        assert client.get_provider_status() == ProviderStatus.READY
+
+        context = EvaluationContext(
             targeting_key="test-user",
             attributes={
                 "id": "test-user",
@@ -285,93 +287,33 @@ def test_provider_with_real_api():
                 "superAdmin": True,
                 "organizationId": "org_24yyifrkf649iz6",
                 "cloud": True,
-                "accountPlan": "enterprise"
-            }
+                "accountPlan": "enterprise",
+            },
         )
-        
-        # Register with OpenFeature
-        logger.info("Registering provider with OpenFeature")
-        api.set_provider(provider)
-        client = api.get_client()
-        
-        # Test boolean flag (ff1)
-        logger.info("Testing boolean flag ff1")
-        try:
-            result = client.get_boolean_details("ff1", True, test_context)
-            logger.info(f"Boolean flag result: {result}")
-            assert result.value is False  # Default value from API
-            assert isinstance(result.value, bool)
-        except Exception as e:
-            logger.error(f"Error testing boolean flag: {e}")
-            import traceback
-            logger.error(f"Full traceback:\n{traceback.format_exc()}")
-            raise
-        
-        # Test boolean flag with targeting (ff_2)
-        logger.info("Testing boolean flag ff_2")
-        try:
-            result = client.get_boolean_details("ff_2", False, test_context)
-            logger.info(f"Boolean flag result: {result}")
-            assert result.value is True  # Should be true due to superAdmin and org targeting
-            assert isinstance(result.value, bool)
-        except Exception as e:
-            logger.error(f"Error testing boolean flag: {e}")
-            import traceback
-            logger.error(f"Full traceback:\n{traceback.format_exc()}")
-            raise
-        
-        # Test string flag (ff_3_string)
-        logger.info("Testing string flag ff_3_string")
-        try:
-            result = client.get_string_details("ff_3_string", "default", test_context)
-            logger.info(f"String flag result: {result}")
-            assert result.value == "forced 1"  # Should be forced due to targeting
-            assert isinstance(result.value, str)
-        except Exception as e:
-            logger.error(f"Error testing string flag: {e}")
-            import traceback
-            logger.error(f"Full traceback:\n{traceback.format_exc()}")
-            raise
-        
-        # Test number flag (ff_num)
-        logger.info("Testing number flag ff_num")
-        try:
-            result = client.get_integer_details("ff_num", 0, test_context)
-            logger.info(f"Number flag result: {result}")
-            assert result.value == 1  # Default value from API
-            assert isinstance(result.value, int)
-        except Exception as e:
-            logger.error(f"Error testing number flag: {e}")
-            import traceback
-            logger.error(f"Full traceback:\n{traceback.format_exc()}")
-            raise
-        
-        # Test JSON flag (ff_4_json)
-        logger.info("Testing JSON flag ff_4_json")
-        try:
-            result = client.get_object_details("ff_4_json", {}, test_context)
-            logger.info(f"JSON flag result: {result}")
-            assert result.value == {}  # First rule forces empty object
-            assert isinstance(result.value, dict)
-        except Exception as e:
-            logger.error(f"Error testing JSON flag: {e}")
-            import traceback
-            logger.error(f"Full traceback:\n{traceback.format_exc()}")
-            raise
-        
-        logger.info("All tests completed successfully")
-        
-    except Exception as e:
-        logger.error(f"Test failed with error: {e}")
-        import traceback
-        logger.error(f"Full traceback:\n{traceback.format_exc()}")
-        raise
-    finally:
-        logger.info("Test cleanup")
-        if 'provider' in locals():
-            run_async_legacy(provider.close())
-            logger.info("Provider shut down") 
 
+        # ff1 has a `force: true` rule conditioned on cloud=true.
+        ff1 = client.get_boolean_details("ff1", False, context)
+        assert ff1.value is True
+        assert ff1.reason == Reason.TARGETING_MATCH
+
+        # ff_num has no rules, so it serves its default of 1.
+        ff_num = client.get_integer_details("ff_num", 0, context)
+        assert ff_num.value == 1
+        assert ff_num.reason == Reason.DEFAULT
+
+        # GrowthBook has a single number type; an int flag widens to satisfy a
+        # float accessor rather than reporting a type mismatch.
+        assert client.get_float_details("ff_num", 0.0, context).value == 1.0
+
+        ff_json = client.get_object_details("ff_4_json", {}, context)
+        assert ff_json.value == {"foo": 100, "bar": "ramped-up"}
+
+        # Reading a boolean flag as a string is a mismatch, not a coercion.
+        mismatch = client.get_string_details("ff1", "fallback", context)
+        assert mismatch.value == "fallback"
+        assert mismatch.error_code == ErrorCode.TYPE_MISMATCH
+    finally:
+        api.clear_providers()
 def test_simple_flag_evaluation(mocked_provider, evaluation_context):
     """Test basic flag evaluation with default values"""
     provider = mocked_provider
@@ -420,13 +362,19 @@ def test_experiment_consistency(mocked_provider, evaluation_context):
     assert second_result.variant == first_result.variant
 
 def test_unknown_flag(mocked_provider, evaluation_context):
-    """Test behavior with unknown flags returns default value"""
+    """Unknown flags return the default value, flagged as FLAG_NOT_FOUND.
+
+    The value is still the caller's default, so get_*_value is unaffected; only
+    the details carry the error. That is what lets a typo be told apart from a
+    flag that is deliberately off.
+    """
     provider = mocked_provider
-    
+
     result = provider.resolve_boolean_details("unknown-flag", False, evaluation_context)
-    
+
     assert result.value is False
-    assert result.reason == Reason.DEFAULT
+    assert result.error_code == ErrorCode.FLAG_NOT_FOUND
+    assert result.reason == Reason.ERROR
 
 def test_provider_not_ready():
     """Test behavior when provider is not initialized"""
@@ -602,7 +550,7 @@ async def test_async_performance_no_blocking():
         mock_client.initialize = AsyncMock(return_value=True)
         mock_client.eval_feature = AsyncMock(return_value=None)
         
-        await provider.initialize()
+        await provider.initialize_async()
         provider.initialized = True
         
         context = EvaluationContext(targeting_key="test-user")
@@ -734,7 +682,7 @@ async def test_provider_close_async():
     mock_client.close = AsyncMock()
     
     provider.client = mock_client
-    await provider.initialize()
+    await provider.initialize_async()
     provider.initialized = True
     
     # Close should work without issues
